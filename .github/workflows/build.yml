@@ -1,0 +1,119 @@
+name: Build TIMER APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Locate and validate project ZIP
+        run: |
+          set -euo pipefail
+          mapfile -t ZIPS < <(find . -type f -iname '*.zip' -not -path './.git/*' -print0 | xargs -0 -r ls -S)
+          if [ "${#ZIPS[@]}" -eq 0 ]; then
+            echo "::error::No .zip file found in the repository. Upload your project ZIP to the repo root."
+            exit 1
+          fi
+          printf 'ZIP files found:\n'; printf '  %s\n' "${ZIPS[@]}"
+          ZIP="${ZIPS[0]}"
+          echo "Using the largest ZIP: $ZIP"
+          unzip -tq "$ZIP" || { echo "::error::$ZIP is not a valid ZIP archive"; exit 1; }
+          echo "PROJECT_ZIP=$ZIP" >> "$GITHUB_ENV"
+
+      - name: Extract ZIP and detect Android project root
+        run: |
+          set -euo pipefail
+          EXTRACT="$RUNNER_TEMP/project"
+          rm -rf "$EXTRACT"; mkdir -p "$EXTRACT"
+          unzip -q "$PROJECT_ZIP" -d "$EXTRACT"
+          mapfile -t CANDS < <(find "$EXTRACT" -type f \( -name settings.gradle.kts -o -name settings.gradle \) \
+            -not -path '*/__MACOSX/*' -not -path '*/build/*' -printf '%h\n' \
+            | awk '{print length($0) " " $0}' | sort -n | cut -d' ' -f2-)
+          ROOT=""
+          for d in "${CANDS[@]}"; do
+            if [ -f "$d/app/build.gradle.kts" ] || [ -f "$d/app/build.gradle" ] || [ -f "$d/build.gradle.kts" ] || [ -f "$d/build.gradle" ]; then
+              ROOT="$d"; break
+            fi
+          done
+          if [ -z "$ROOT" ]; then
+            echo "::error::Could not find an Android project (settings.gradle[.kts]) inside the ZIP."
+            echo "ZIP contents:"; find "$EXTRACT" -maxdepth 3 | head -80
+            exit 1
+          fi
+          echo "Android project root: $ROOT"
+          ls -la "$ROOT"
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;34.0.0"
+          echo "sdk.dir=$ANDROID_HOME" > "$PROJECT_ROOT/local.properties"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Prepare Gradle wrapper
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -euo pipefail
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "Wrapper missing; generating it with Gradle 8.7"
+            gradle wrapper --gradle-version 8.7 --distribution-type bin
+          fi
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Validate Gradle project
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: ./gradlew projects --stacktrace
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: ./gradlew assembleDebug --stacktrace --no-daemon
+
+      - name: Verify APK exists
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -euo pipefail
+          APK=$(find . -path '*/build/outputs/apk/debug/*.apk' | head -1)
+          if [ -z "$APK" ]; then
+            echo "::error::Debug APK was not produced"
+            find . -name '*.apk' || true
+            exit 1
+          fi
+          ls -lh "$APK"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TIMER-debug-apk
+          path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: |
+            ${{ env.PROJECT_ROOT }}/**/build/reports/**
+          if-no-files-found: ignore
